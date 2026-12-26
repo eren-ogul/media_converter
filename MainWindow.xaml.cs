@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
@@ -25,20 +26,70 @@ namespace MediaConverter
             int currentFileIndex = 0;
             TimeSpan totalDuration = TimeSpan.Zero;
             string currentFileName = "";
+            bool currentFileFailed = false; // Sadece UI thread'inde okunur/yazılır
+            int basariliSayisi = 0;
+            int basarisizSayisi = 0;
+
+            // Bir dosya bittiğinde sonucunu (başarılı / başarısız) log'a yazar. UI thread'inde çağrılmalı.
+            void DosyaSonucunuYaz()
+            {
+                if (string.IsNullOrEmpty(currentFileName)) return;
+
+                if (currentFileFailed)
+                {
+                    basarisizSayisi++;
+                    TxtLog.AppendText($"[✗] Başarısız dosya: {currentFileName}\n\n");
+                }
+                else
+                {
+                    basariliSayisi++;
+                    TxtLog.AppendText($"[✓] Biten dosya: {currentFileName}\n\n");
+                }
+            }
 
             string batPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "resources", batFileName);
 
             Process process = new Process();
             process.StartInfo.FileName = batPath;
+            process.StartInfo.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
             process.StartInfo.UseShellExecute = false;
             process.StartInfo.RedirectStandardOutput = true; // "echo Isleniyor:" yazılarını okumak için
             process.StartInfo.RedirectStandardError = true;  // ffmpeg'in yüzde loglarını okumak için
+            process.StartInfo.StandardOutputEncoding = Encoding.UTF8;
+            process.StartInfo.StandardErrorEncoding = Encoding.UTF8;
             process.StartInfo.CreateNoWindow = true;         // Siyah ekranı gizle
 
             // 1. KISIM: .bat dosyasının kendi yazdığı yazıları (echo) dinle
             process.OutputDataReceived += (sender, e) =>
             {
-                if (!string.IsNullOrEmpty(e.Data) && e.Data.Contains("Isleniyor:"))
+                if (string.IsNullOrEmpty(e.Data)) return;
+
+                // .bat dosyasının bilgilendirme satırları (örn. "CPU ile açılıyor", "HDR uyarısı")
+                if (e.Data.StartsWith("Bilgi:"))
+                {
+                    string bilgi = e.Data.Substring("Bilgi:".Length).Trim();
+                    Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        TxtLog.AppendText($"[i] {bilgi}\n");
+                        TxtLog.ScrollToEnd();
+                    }));
+                    return;
+                }
+
+                // .bat dosyasının bildirdiği kesin hata: o anki dosya başarısız sayılır
+                if (e.Data.StartsWith("Hata:"))
+                {
+                    string hata = e.Data.Substring("Hata:".Length).Trim();
+                    Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        currentFileFailed = true;
+                        TxtLog.AppendText($"[!] HATA: {hata}\n");
+                        TxtLog.ScrollToEnd();
+                    }));
+                    return;
+                }
+
+                if (e.Data.Contains("Isleniyor:"))
                 {
                     currentFileIndex++;
                     totalDuration = TimeSpan.Zero;
@@ -48,14 +99,12 @@ namespace MediaConverter
 
                     Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        // Varsa eski dosyanın bittiğini yazdır
-                        if (!string.IsNullOrEmpty(currentFileName))
-                        {
-                            TxtLog.AppendText($"[✓] Biten dosya: {currentFileName}\n\n");
-                        }
+                        // Varsa eski dosyanın sonucunu yazdır
+                        DosyaSonucunuYaz();
 
                         // Yeni dosyaya geç ve başladığını yazdır
                         currentFileName = newFileName;
+                        currentFileFailed = false;
                         TxtLog.AppendText($"[►] Başlanan dosya: {currentFileName}...\n");
                         TxtLog.ScrollToEnd();
 
@@ -71,19 +120,9 @@ namespace MediaConverter
             {
                 if (string.IsNullOrEmpty(e.Data)) return;
 
-                // Özel Hata 22 (10-bit HDR / H264 Uyuşmazlığı) Kontrolü
-                if (e.Data.Contains("-22") || e.Data.Contains("Invalid argument"))
-                {
-                    Application.Current.Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        TxtLog.AppendText($"\n[!] HATA: Bu video yüksek renk derinliğine (10-bit HDR) sahip olduğu için H.264 kodlayıcı ile işlenemedi.\n");
-                        TxtLog.AppendText($"[!] Çözüm: Lütfen video çözünürlüğü seçerken H.264 yerine H.265 (HEVC) seçeneklerini kullanın.\n\n");
-                        TxtLog.ScrollToEnd();
-                    }));
-                }
-
-                //Eğer FFmpeg hata(Error) verirse bunu log ekranına yazdıralım
-                else if (e.Data.Contains("Error") || e.Data.Contains("fatal") || e.Data.Contains("Invalid"))
+                // FFmpeg'in kendi hata mesajlarını olduğu gibi göster.
+                // (Kesin başarısızlık kararını .bat dosyası "Hata:" satırıyla bildirir.)
+                if (e.Data.Contains("Error") || e.Data.Contains("fatal") || e.Data.Contains("Invalid"))
                 {
                     string hataMesaji = e.Data;
                     Application.Current.Dispatcher.BeginInvoke(new Action(() =>
@@ -127,20 +166,28 @@ namespace MediaConverter
             process.EnableRaisingEvents = true;
             process.Exited += (sender, e) =>
             {
+                // Exited olayı, çıktıların hepsi okunmadan tetiklenebilir.
+                // Parametresiz WaitForExit, tüm stdout/stderr satırları işlenene kadar bekler.
+                process.WaitForExit();
+
                 // İşlem tamamen bitince UI'ı son kez güncelle
                 Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    // En son biten dosyayı da bitti olarak ekrana yazdır
-                    if (!string.IsNullOrEmpty(currentFileName))
+                    // En son dosyanın sonucunu da yazdır
+                    DosyaSonucunuYaz();
+
+                    if (basarisizSayisi > 0)
                     {
-                        TxtLog.AppendText($"[✓] Biten dosya: {currentFileName}\n\n");
+                        TxtLog.AppendText($"Sonuç: {basariliSayisi} başarılı, {basarisizSayisi} başarısız.\n");
                     }
 
                     PbProgress.Value = 100;
                     TxtPercentage.Text = "%100";
+                    TxtLog.ScrollToEnd();
+
+                    tcs.TrySetResult(true);
                 }));
 
-                tcs.SetResult(true);
                 process.Dispose();
             };
 
